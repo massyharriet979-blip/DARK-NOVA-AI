@@ -1,0 +1,130 @@
+import express from "express";
+import cors from "cors";
+import dotenv from "dotenv";
+import path from "path";
+import fs from "fs";
+import { fileURLToPath } from "url";
+import { SYSTEM_PROMPT, AI_NAME } from "./rules/darkNova.js";
+import { CODING_RULES } from "./rules/coding.js";
+dotenv.config();
+const app = express();
+const PORT = process.env.PORT || 10000;
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+app.use(cors());
+app.use(express.json());
+app.use(express.static(path.join(__dirname, "public")));
+app.use(express.static(__dirname));
+app.post("/api/chat", async (req, res) => {
+  const { model, messages } = req.body;
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  try {
+    const lastText = messages && messages.length ? (messages[messages.length - 1].text || "").toLowerCase() : "";
+    const isCode = ["code", "fix", "html", "css", "javascript", "js", "python", "function", "bug", "error", "build", "app", "website"].some(w => lastText.includes(w));
+    const systemPrompt = isCode ? SYSTEM_PROMPT + "\n\n" + CODING_RULES : SYSTEM_PROMPT;
+    if (model === "groq") {
+      const groqRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + process.env.GROQ_API_KEY
+        },
+        body: JSON.stringify({
+          model: "llama-3.3-70b-versatile",
+          stream: true,
+          messages: [
+            { role: "system", content: systemPrompt },
+            ...messages.map(m => ({
+              role: m.role === "ai" ? "assistant" : "user",
+              content: m.text
+            }))
+          ]
+        })
+      });
+      if (!groqRes.ok) {
+        res.write(`data: ${JSON.stringify({ error: AI_NAME + " error " + groqRes.status })}\n\n`);
+        return res.end();
+      }
+      const reader = groqRes.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop();
+        for (const line of lines) {
+          const t = line.trim();
+          if (!t.startsWith("data:")) continue;
+          const data = t.slice(5).trim();
+          if (!data || data === "[DONE]") continue;
+          try {
+            const j = JSON.parse(data);
+            const text = j.choices?.[0]?.delta?.content || "";
+            if (text) res.write(`data: ${JSON.stringify({ text })}\n\n`);
+          } catch {}
+        }
+      }
+      return res.end();
+    }
+    const geminiRes = await fetch(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse&key=" + process.env.GEMINI_API_KEY,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          system_instruction: {
+            parts: [{ text: systemPrompt }]
+          },
+          contents: messages.map(m => ({
+            role: m.role === "ai" ? "model" : "user",
+            parts: [{ text: m.text }]
+          }))
+        })
+      }
+    );
+    if (!geminiRes.ok) {
+      res.write(`data: ${JSON.stringify({ error: AI_NAME + " error " + geminiRes.status })}\n\n`);
+      return res.end();
+    }
+    const reader = geminiRes.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop();
+      for (const line of lines) {
+        const t = line.trim();
+        if (!t.startsWith("data:")) continue;
+        const data = t.slice(5).trim();
+        if (!data || data === "[DONE]") continue;
+        try {
+          const j = JSON.parse(data);
+          const text = j.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("") || "";
+          if (text) res.write(`data: ${JSON.stringify({ text })}\n\n`);
+        } catch {}
+      }
+    }
+    return res.end();
+  } catch (err) {
+    res.write(`data: ${JSON.stringify({ error: "Server error" })}\n\n`);
+    return res.end();
+  }
+});
+app.get("*", (req, res) => {
+  const publicIndex = path.join(__dirname, "public", "index.html");
+  const rootIndex = path.join(__dirname, "index.html");
+  if (fs.existsSync(publicIndex)) {
+    return res.sendFile(publicIndex);
+  }
+  return res.sendFile(rootIndex);
+});
+app.listen(PORT, () => {
+  console.log(AI_NAME + " running on " + PORT);
+});
