@@ -1,0 +1,9 @@
+node_modules/
+.env
+.env.local
+js/env.js
+.DS_Store
+*.log
+dist/
+build/
+.vscode/
